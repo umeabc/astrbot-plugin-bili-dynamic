@@ -1,0 +1,79 @@
+{
+  "uids": {
+    "type": "list",
+    "description": "订阅的 UP 主 UID 列表",
+    "default": [],
+    "hint": "填 UP 主的 UID（纯数字），例如 2、546195；也兼容粘贴 https://space.bilibili.com/xxx 链接。新加订阅首次轮询只记录基线，不会刷屏历史动态。"
+  },
+  "push_targets": {
+    "type": "list",
+    "description": "固定推送目标（unified_msg_origin）",
+    "default": [],
+    "hint": "格式为 平台ID:消息类型:会话ID，如 aiocqhttp:GroupMessage:123456789。更推荐在目标群/私聊里直接发送 /bili_dynamic bind 自动绑定，无需手填。配置里的目标与指令绑定的目标会合并。"
+  },
+  "poll_interval_seconds": {
+    "type": "int",
+    "description": "轮询间隔（秒）",
+    "default": 120,
+    "hint": "默认 120 秒，最小 30 秒。间隔过短容易触发 B 站限流（-352 或空列表），订阅较多时建议 180~300 秒。"
+  },
+  "cookie": {
+    "type": "string",
+    "description": "B 站 Cookie（可选，建议填）",
+    "default": "",
+    "secret": true,
+    "hint": "可选。填写浏览器登录后的 Cookie（至少包含 SESSDATA 与 bili_jct）能显著降低接口风控概率、提高稳定性；留空则使用游客身份自动获取 buvid3。"
+  },
+  "include_forward": {
+    "type": "bool",
+    "description": "推送转发动态",
+    "default": true,
+    "hint": "关闭后，UP 主的转发动态会被跳过（仍会标记为已读）。"
+  },
+  "push_existing_on_start": {
+    "type": "bool",
+    "description": "首次启动时补推最新动态",
+    "default": false,
+    "hint": "默认关闭：首次轮询只把当前已有动态标记为已读，之后的新动态才推送。开启后首次会补推每个 UP 最新若干条（受单次上限约束）。"
+  },
+  "max_push_per_round": {
+    "type": "int",
+    "description": "单轮单个 UP 最多推送条数",
+    "default": 5,
+    "hint": "防止停更较久或突发连发时刷屏。超出部分只标记已读并记录日志。"
+  },
+  "card_width": {
+    "type": "int",
+    "description": "卡片图片宽度（像素）",
+    "default": 800,
+    "slider": {
+      "min": 640,
+      "max": 1080,
+      "step": 20
+    }
+  },
+  "max_text_lines": {
+    "type": "int",
+    "description": "正文最大行数",
+    "default": 14,
+    "hint": "超出后截断为省略号，完整内容可点卡片底部链接查看。"
+  },
+  "font_path": {
+    "type": "string",
+    "description": "自定义中文字体文件路径（可选）",
+    "default": "",
+    "hint": "留空自动查找微软雅黑、Noto Sans CJK、苹方、文泉驿等系统字体。Linux 精简镜像若中文显示方块，请安装 fonts-noto-cjk 或在此指定 ttf/ttc/otf 路径。"
+  },
+  "admin_only": {
+    "type": "bool",
+    "description": "管理指令仅管理员可用",
+    "default": true,
+    "hint": "限制 bind / unbind / test / check 指令只能由 AstrBot 管理员执行。"
+  },
+  "append_link_text": {
+    "type": "bool",
+    "description": "图片外附带可点击的动态链接文本",
+    "default": true,
+    "hint": "图片上的链接无法直接点击，开启后会在同一条消息里附带一行原动态链接文本。"
+  }
+}
