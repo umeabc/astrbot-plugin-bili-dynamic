@@ -2,7 +2,7 @@ name: astrbot_plugin_bili_dynamic
 display_name: B站动态固定推送
 desc: 定时轮询指定 B 站 UP 主的动态，渲染成卡片图片后主动推送到固定群聊/私聊。仅包含动态推送，无直播、AI、面板等额外功能。
 short_desc: 定时轮询 B 站 UP 主动态，渲染卡片图片固定推送
-version: "1.0.1"
+version: "1.0.2"
 author: umeabc
 repo: https://github.com/umeabc/astrbot-plugin-bili-dynamic
 astrbot_version: ">=4.5.0"

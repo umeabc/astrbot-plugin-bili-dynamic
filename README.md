@@ -23,7 +23,7 @@
    ```
 3. 重载/启用插件。插件会起一个后台轮询任务，卸载或重载时会自动取消任务并释放网络会话。
 
-> 字体：Windows 自动使用微软雅黑；Linux 会依次查找系统 CJK 字体与 AstrBot 的 `data/font.ttf`。如果都没有（例如默认 Docker 镜像无中文字体），插件会**自动下载开源 Noto Sans SC 字体**并缓存在插件数据目录 `fonts/NotoSansSC-VF.ttf`（约 17MB，首次启动后台下载一次，后续不再下载）。若服务器连 jsDelivr 也不通，可在 WebUI `font_path` 指定任意 ttf/ttc/otf 中文字体文件，或执行 `apt install fonts-noto-cjk`。
+> 字体：Windows 自动使用微软雅黑；Linux 会依次查找系统 CJK 字体与 AstrBot 的 `data/font.ttf`。如果都没有（例如默认 Docker 镜像无中文字体），插件会**自动下载开源思源黑体 / Noto Sans SC**（常规+粗体）并缓存在插件数据目录 `fonts/` 下（首次下载约 30MB，优先走国内清华 TUNA 镜像，备用 Cloudflare 节点 `testingcf.jsdelivr.net` 与 jsDelivr 其他节点，后续不再下载）。若仍不通，可在 WebUI `font_path` 指定任意 ttf/ttc/otf 中文字体文件，或执行 `apt install fonts-noto-cjk`。
 
 ## 快速配置（3 步）
 

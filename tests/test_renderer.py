@@ -105,17 +105,19 @@ async def test_font_auto_download_when_system_has_no_cjk(monkeypatch, tmp_path):
 
     calls = {"download": 0}
 
-    async def fake_download(dest: Path) -> bool:
+    async def fake_download(fonts_dir: Path) -> bool:
         calls["download"] += 1
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"fake-noto-sans-sc-font-bytes")
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        (fonts_dir / "SourceHanSansSC-Regular.otf").write_bytes(
+            b"fake-source-han-sans-font-bytes"
+        )
         return True
 
-    monkeypatch.setattr(card_renderer, "_download_noto_font", fake_download)
+    monkeypatch.setattr(card_renderer, "_download_cjk_fonts", fake_download)
     monkeypatch.setattr(
         card_renderer,
         "_font_has_cjk",
-        lambda p: str(p).endswith("NotoSansSC-VF.ttf") and Path(p).is_file(),
+        lambda p: Path(p).is_file() and Path(p).stat().st_size > 0,
     )
     monkeypatch.setattr(
         DynamicCardRenderer,
@@ -148,3 +150,67 @@ def _tiny_png() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (800, 300), (255, 255, 255)).save(buf, format="PNG")
     return buf.getvalue()
+
+
+async def test_emergency_image_fallback_when_main_layout_raises():
+    if not DynamicCardRenderer(client=FakeImageClient()).fonts.available:
+        import pytest
+
+        pytest.skip("本机无系统 CJK 字体")
+    card = parse_dynamic(
+        {
+            "id_str": "990011",
+            "type": "DYNAMIC_TYPE_WORD",
+            "modules": {
+                "module_author": {"name": "测试UP", "mid": 1, "pub_ts": 1798200000},
+                "module_dynamic": {"desc": {"text": "应急卡片测试文字"}},
+            },
+        }
+    )
+    renderer = DynamicCardRenderer(client=FakeImageClient(), width=800)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("主版式测试异常")
+
+    import unittest.mock as mock
+
+    with mock.patch.object(DynamicCardRenderer, "_render_sync", boom):
+        data = await renderer.render(card)
+    im = Image.open(io.BytesIO(data))
+    assert im.format == "PNG" and im.width == 800 and im.height > 150
+
+
+async def test_raqm_newline_never_reaches_getlength():
+    """模拟 RAQM 引擎：getlength 遇到换行即抛异常，卡片仍须正常渲染。"""
+    import unittest.mock as mock
+
+    card = parse_dynamic(
+        {
+            "id_str": "991122",
+            "type": "DYNAMIC_TYPE_DRAW",
+            "modules": {
+                "module_author": {"name": "BA校委会", "mid": 1, "pub_ts": 1798200000},
+                "module_dynamic": {
+                    "desc": {
+                        "rich_text_nodes": [
+                            {"text": "第一行", "type": "RICH_TEXT_NODE_TYPE_TEXT"},
+                            {"text": "\r\n第二行\n\n第三行", "type": "RICH_TEXT_NODE_TYPE_TEXT"},
+                        ]
+                    }
+                },
+            },
+        }
+    )
+    renderer = DynamicCardRenderer(client=FakeImageClient(), width=800)
+    renderer.fonts.get(24)  # 先建立字体
+    orig_getlength = type(renderer.fonts.get(24)).getlength
+
+    def strict_getlength(self, text, *args, **kwargs):
+        if "\n" in text or "\r" in text:
+            raise RuntimeError("raqm_layout() failed.")
+        return orig_getlength(self, text, *args, **kwargs)
+
+    with mock.patch("PIL.ImageFont.FreeTypeFont.getlength", strict_getlength):
+        data = await renderer.render(card)
+    im = Image.open(io.BytesIO(data))
+    assert im.format == "PNG" and im.width == 800 and im.height > 250

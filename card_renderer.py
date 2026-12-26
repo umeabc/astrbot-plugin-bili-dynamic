@@ -7,6 +7,7 @@ import io
 import math
 import os
 import re
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +78,12 @@ _FONT_CANDIDATES_BOLD = [
     "/System/Library/Fonts/PingFang.ttc",
 ]
 
-_FONT_DOWNLOAD_URLS = [
+_TUNA_BASE = (
+    "https://mirrors.tuna.tsinghua.edu.cn/adobe-fonts/source-han-sans/OTF/SimplifiedChinese"
+)
+
+_VARIABLE_FONT_URLS = [
+    "https://testingcf.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
     "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
     "https://fastly.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
     "https://gcore.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
@@ -154,12 +160,14 @@ def _resolve_font_paths(
     if data_dir is not None:
         reg_candidates.extend(
             [
+                str(data_dir / "fonts" / "SourceHanSansSC-Regular.otf"),
                 str(data_dir / "fonts" / "NotoSansSC-VF.ttf"),
                 str(data_dir / "font.ttf"),
             ]
         )
         bold_candidates.extend(
             [
+                str(data_dir / "fonts" / "SourceHanSansSC-Bold.otf"),
                 str(data_dir / "fonts" / "NotoSansSC-VF.ttf"),
                 str(data_dir / "font-bold.ttf"),
             ]
@@ -188,33 +196,63 @@ def _resolve_font_paths(
     return reg, bold or reg
 
 
-async def _download_noto_font(dest: Path) -> bool:
-    """从镜像下载开源 Noto Sans SC 可变字体到插件数据目录。"""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(".ttf.part")
-    for url in _FONT_DOWNLOAD_URLS:
+async def _fetch_font_file(url: str, dest: Path) -> bool:
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(90.0, connect=12.0), follow_redirects=True
+        ) as client:
+            async with client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    return False
+                with open(tmp, "wb") as f:
+                    async for chunk in resp.aiter_bytes(256 * 1024):
+                        f.write(chunk)
+        if tmp.stat().st_size > 1_000_000 and _font_has_cjk(str(tmp)):
+            os.replace(tmp, dest)
+            return True
+    except Exception:
+        pass
+    finally:
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(90.0, connect=15.0), follow_redirects=True
-            ) as client:
-                async with client.stream("GET", url) as resp:
-                    if resp.status_code != 200:
-                        continue
-                    with open(tmp, "wb") as f:
-                        async for chunk in resp.aiter_bytes(256 * 1024):
-                            f.write(chunk)
-            if tmp.stat().st_size > 1_000_000 and _font_has_cjk(str(tmp)):
-                os.replace(tmp, dest)
-                return True
-        except Exception:
-            continue
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
     return False
+
+
+async def _download_cjk_fonts(fonts_dir: Path) -> bool:
+    """下载开源中文字体（思源黑体/Noto Sans SC），优先国内直连镜像。"""
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+    reg = fonts_dir / "SourceHanSansSC-Regular.otf"
+    bold = fonts_dir / "SourceHanSansSC-Bold.otf"
+    if not (reg.is_file() and _font_has_cjk(str(reg))):
+        if await _fetch_font_file(f"{_TUNA_BASE}/SourceHanSansSC-Regular.otf", reg):
+            # 常规字体拿到后即可出图；粗体尽力下载
+            await _fetch_font_file(f"{_TUNA_BASE}/SourceHanSansSC-Bold.otf", bold)
+            return True
+    elif bold.is_file():
+        return True
+
+    var_dest = fonts_dir / "NotoSansSC-VF.ttf"
+    for url in _VARIABLE_FONT_URLS:
+        if await _fetch_font_file(url, var_dest):
+            return True
+    return False
+
+
+def _load_resized_image(data: bytes, max_side: int = 1500) -> Image.Image | None:
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            if getattr(src, "is_animated", False):
+                src.seek(0)
+            src.load()
+            # 提前缩放到卡片所需尺寸以内，避免大图原尺寸解码占爆 Docker 内存
+            src.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            return src.convert("RGBA").copy()
+    except Exception:
+        return None
 
 
 class FontBank:
@@ -271,39 +309,56 @@ class FontBank:
 
 
 def text_width(text: str, font: ImageFont.ImageFont) -> int:
-    if not text:
+    if not text or text == "\n":
+        return 0
+    # Pillow 的 RAQM 引擎对包含换行符的字符串调用 getlength 会直接抛 raqm_layout() failed
+    s = text.replace("\r", "").replace("\n", "")
+    if not s:
         return 0
     try:
-        return int(math.ceil(font.getlength(text)))
-    except AttributeError:
-        bbox = font.getbbox(text)
-        return max(0, bbox[2] - bbox[0])
+        return int(math.ceil(font.getlength(s)))
+    except Exception:
+        try:
+            bbox = font.getbbox(s)
+            return max(0, bbox[2] - bbox[0])
+        except Exception:
+            size = int(getattr(font, "size", 20) or 20)
+            return len(s) * size
 
 
 _TOKEN_RE = re.compile(
-    r"\n|\s+|[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]|[A-Za-z0-9_]+(?:['’\-][A-Za-z0-9_]+)*|[^\s]"
+    r"\n|[ \t]+|[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]|[A-Za-z0-9_]+(?:['’\-][A-Za-z0-9_]+)*|[^\s]"
 )
 
-_MISSING_SIG_CACHE: dict[int, bytes] = {}
+_MISSING_SIG_CACHE: "weakref.WeakKeyDictionary[Any, bytes]" = weakref.WeakKeyDictionary()
 
 
 def clean_unsupported_chars(text: str, font: ImageFont.ImageFont) -> str:
     """剔除当前字体完全不支持的字形（避免画成豆腐块方框）。"""
     if not text:
         return text
-    key = id(font)
-    sig = _MISSING_SIG_CACHE.get(key)
+    try:
+        sig = _MISSING_SIG_CACHE.get(font)
+    except TypeError:
+        sig = None
     if sig is None:
         try:
             sig = bytes(font.getmask("\u0378", mode="1"))
         except Exception:
             return text
-        _MISSING_SIG_CACHE[key] = sig
+        try:
+            _MISSING_SIG_CACHE[font] = sig
+        except TypeError:
+            pass
     if not sig:
         return text
     out = []
     for ch in text:
-        if ch.isspace() or bytes(font.getmask(ch, mode="1")) != sig:
+        try:
+            keep = ch.isspace() or bytes(font.getmask(ch, mode="1")) != sig
+        except Exception:
+            keep = ch.isspace()  # 控制字符若导致 RAQM 异常且非空白则剔除
+        if keep:
             out.append(ch)
     return "".join(out)
 
@@ -419,13 +474,9 @@ def _open_images(raw_map: dict[str, bytes]) -> dict[str, Image.Image]:
     for url, data in raw_map.items():
         if not data:
             continue
-        try:
-            im = Image.open(io.BytesIO(data))
-            if getattr(im, "is_animated", False):
-                im.seek(0)
-            out[url] = im.convert("RGBA").copy()
-        except Exception:
-            continue
+        im = _load_resized_image(data, max_side=1500)
+        if im is not None:
+            out[url] = im
     return out
 
 
@@ -452,7 +503,7 @@ class DynamicCardRenderer:
         return "未找到（将自动下载 Noto Sans SC）"
 
     async def ensure_font(self) -> bool:
-        """确保有可用的中文字体；系统无中文字体时自动下载 Noto Sans SC。"""
+        """确保有可用的中文字体；系统无中文字体时自动下载思源黑体/Noto Sans SC。"""
         if self.fonts.available:
             return True
         async with self._font_lock:
@@ -460,12 +511,7 @@ class DynamicCardRenderer:
             if self.fonts.available:
                 return True
             base = self.data_dir or Path.cwd()
-            dest = base / "fonts" / "NotoSansSC-VF.ttf"
-            if dest.is_file() and _font_has_cjk(str(dest)):
-                self.fonts.reload()
-                if self.fonts.available:
-                    return True
-            ok = await _download_noto_font(dest)
+            ok = await _download_cjk_fonts(base / "fonts")
             self.fonts.reload()
             return bool(ok and self.fonts.available)
 
@@ -488,7 +534,84 @@ class DynamicCardRenderer:
 
         pairs = await asyncio.gather(*(fetch(u) for u in urls))
         raw_map = dict(pairs)
-        return await asyncio.to_thread(self._render_sync, card, raw_map)
+        try:
+            return await asyncio.to_thread(self._render_sync, card, raw_map)
+        except Exception:
+            # 主卡片渲染遇到意外版式/数据问题时，降级为精简图片卡片（仍是图片而不是纯文字）
+            import logging
+
+            logging.getLogger("astrbot").exception(
+                "[bili_dynamic] 主卡片版式渲染异常，启用精简图片卡片兜底"
+            )
+            return await asyncio.to_thread(
+                self._render_emergency_card, card, raw_map
+            )
+
+    def _render_emergency_card(
+        self, card: DynamicCard, raw_map: dict[str, bytes]
+    ) -> bytes:
+        loaded = _open_images(raw_map)
+        width = self.width
+        margin, pad = 20, 24
+        cw = width - (margin + pad) * 2
+        canvas = Image.new("RGB", (width, 6000), CANVAS_BG)
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle((margin, margin, width - margin, 5980), fill="#FFFFFF")
+
+        y = margin + pad
+        x = margin + pad
+        f_name = self.fonts.get(26, bold=True)
+        f_body = self.fonts.get(23)
+        f_small = self.fonts.get(18)
+
+        avatar = loaded.get(card.author_face)
+        _circle_paste(canvas, avatar, x, y, 56)
+        draw.text(
+            (x + 72, y + 4),
+            _ellipsize(card.author_name or "B站动态", f_name, cw - 80),
+            font=f_name,
+            fill=card.vip_color if card.is_vip else TEXT_MAIN,
+        )
+        draw.text(
+            (x + 72, y + 38),
+            f"{format_pub_time(card.pub_ts)} · {card.action_label}",
+            font=f_small,
+            fill=TEXT_MUTED,
+        )
+        y += 84
+
+        body = card.body_text.strip() or card.title or (card.video.title if card.video else "") or card.notice or "动态卡片"
+        for line in wrap_plain_lines(body, f_body, cw, 14):
+            draw.text((x, y), line, font=f_body, fill=TEXT_MAIN)
+            y += 38
+        y += 14
+
+        imgs = [i for i in card.images[:4] if loaded.get(i.url)] or (
+            [ImageItem(url=card.video.cover)] if card.video and loaded.get(card.video.cover) else []
+        )
+        for item in imgs:
+            im = loaded.get(item.url)
+            if im is None:
+                continue
+            cell = min(cw, 460)
+            ratio = min(1.5, max(0.5, im.height / max(1, im.width)))
+            h = int(cell * ratio)
+            _rounded_paste(canvas, im, (x, y, x + cell, y + h), radius=10)
+            y += h + 12
+        if card.repost:
+            rtext = f"转发自 {card.repost.author_name}：{card.repost.plain_summary(160)}"
+            for line in wrap_plain_lines(rtext, f_small, cw - 20, 5):
+                draw.text((x + 10, y), line, font=f_small, fill=TEXT_SUB)
+                y += 28
+            y += 8
+
+        draw.text((x, y), card.url, font=f_small, fill=BLUE)
+        final_h = min(5980, int(y + 50))
+        out = Image.new("RGB", (width, final_h), "#FFFFFF")
+        out.paste(canvas.crop((0, 0, width, final_h)), (0, 0))
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", compress_level=6)
+        return buf.getvalue()
 
     # ------------------------------------------------------------------
     # 同步绘制部分（在线程中执行）
@@ -588,10 +711,12 @@ class DynamicCardRenderer:
                 es_w = max(8, int(em_img.width * (es / max(1, em_img.height))))
                 tokens.append(("img", em_img.resize((es_w, es), Image.Resampling.LANCZOS), font, color, es_w))
                 continue
-            for tok in _TOKEN_RE.findall(seg.text):
+            seg_text = seg.text.replace("\r\n", "\n").replace("\r", "\n")
+            for tok in _TOKEN_RE.findall(seg_text):
                 tok = clean_unsupported_chars(tok, font)
                 if tok:
-                    tokens.append(("text", tok, font, color, text_width(tok, font)))
+                    w = 0 if tok == "\n" else text_width(tok, font)
+                    tokens.append(("text", tok, font, color, w))
 
         lines: list[list[tuple[str, Any, Any, str, int]]] = []
         cur: list[tuple[str, Any, Any, str, int]] = []

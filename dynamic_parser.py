@@ -171,7 +171,9 @@ def _pub_ts(raw: Any) -> int:
 
 
 def _segment_from_node(node: dict[str, Any]) -> TextSegment | None:
-    text = str(node.get("text") or node.get("orig_text") or "")
+    text = str(node.get("text") or node.get("orig_text") or "").replace(
+        "\r\n", "\n"
+    ).replace("\r", "\n")
     if not text:
         return None
     ntype = str(node.get("type") or "")
@@ -234,7 +236,7 @@ def _nodes_or_text(container: Any) -> list[TextSegment]:
         return _merge_segments(segs)
     text = container.get("text")
     if text:
-        return [TextSegment(str(text))]
+        return [TextSegment(str(text).replace("\r\n", "\n").replace("\r", "\n"))]
     return []
 
 
