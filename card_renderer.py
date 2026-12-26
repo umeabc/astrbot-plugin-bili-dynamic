@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
 
+import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 try:
@@ -38,6 +40,7 @@ CANVAS_BG = "#F2F4F8"
 BLUE = "#5087EC"
 
 _FONT_CANDIDATES_REGULAR = [
+    # 自动下载缓存的 Noto Sans SC 与插件目录字体（由 _resolve_font_paths 放到更前）
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/Deng.ttf",
     "C:/Windows/Fonts/simhei.ttf",
@@ -46,8 +49,14 @@ _FONT_CANDIDATES_REGULAR = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto-cjk/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/opentype/source-han-sans/SourceHanSansSC-Regular.otf",
+    "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
     "/System/Library/Fonts/PingFang.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
 ]
@@ -61,68 +70,200 @@ _FONT_CANDIDATES_BOLD = [
     "C:/Windows/Fonts/msyh.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Bold.otf",
+    "/usr/share/fonts/opentype/source-han-sans/SourceHanSansSC-Bold.otf",
+    "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Bold.otf",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/System/Library/Fonts/PingFang.ttc",
 ]
 
+_FONT_DOWNLOAD_URLS = [
+    "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "https://fastly.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "https://gcore.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+]
 
-def _resolve_font_path(custom_path: str = "") -> tuple[str | None, str | None]:
-    reg: str | None = None
+_CJK_NAME_RE = re.compile(
+    r"(cjk|notosanssc|sourcehan|wqy|wenquanyi|droid|simhei|msyh|simsun|songti|heiti)",
+    re.IGNORECASE,
+)
+
+
+def _font_has_cjk(path: str) -> bool:
+    """确认字体文件真的能渲染中文字符“中”（排除纯拉丁字体）。"""
+    try:
+        f = ImageFont.truetype(path, 20)
+        m_cjk = bytes(f.getmask("中", mode="1"))
+        m_miss = bytes(f.getmask("\u0378", mode="1"))
+        return bool(m_cjk) and (not m_miss or m_cjk != m_miss)
+    except Exception:
+        return False
+
+
+def _astrbot_data_fonts() -> tuple[list[str], list[str]]:
+    dirs: list[Path] = []
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        dirs.append(Path(get_astrbot_data_path()))
+    except Exception:
+        pass
+    dirs.extend([Path("/AstrBot/data"), Path.cwd() / "data"])
+    regs: list[str] = []
+    bolds: list[str] = []
+    for d in dirs:
+        r, b = d / "font.ttf", d / "font-bold.ttf"
+        if str(r) not in regs:
+            regs.append(str(r))
+            bolds.append(str(b))
+    return regs, bolds
+
+
+def _scan_linux_fonts() -> list[str]:
+    root = Path("/usr/share/fonts")
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            if name.lower().endswith((".ttf", ".ttc", ".otf")) and _CJK_NAME_RE.search(name):
+                found.append(str(Path(dirpath) / name))
+                if len(found) >= 20:
+                    return found
+    return found
+
+
+def _resolve_font_paths(
+    custom_path: str = "", data_dir: Path | None = None
+) -> tuple[str | None, str | None]:
+    reg_candidates: list[str] = []
+    bold_candidates: list[str] = []
+
     if custom_path and Path(custom_path).is_file():
-        reg = custom_path
-    else:
-        for p in _FONT_CANDIDATES_REGULAR:
-            if Path(p).is_file():
-                reg = p
-                break
-    bold: str | None = None
-    custom_bold_candidates: list[str] = []
-    if custom_path and Path(custom_path).is_file():
-        custom_bold_candidates.append(custom_path)
-    if custom_path and Path(custom_path).is_file():
-        # 自定义同目录下的 Bold 字重（若有）
         p = Path(custom_path)
-        custom_bold_candidates.insert(
-            0,
-            str(p.with_name(p.stem + "-Bold" + p.suffix)),
+        reg_candidates.append(str(p))
+        bold_candidates.extend(
+            [
+                str(p.with_name(p.stem + "-Bold" + p.suffix)),
+                str(p),
+            ]
         )
-    for p in custom_bold_candidates + _FONT_CANDIDATES_BOLD:
-        if Path(p).is_file():
+
+    # 插件目录内已下载/用户放置的字体优先
+    if data_dir is not None:
+        reg_candidates.extend(
+            [
+                str(data_dir / "fonts" / "NotoSansSC-VF.ttf"),
+                str(data_dir / "font.ttf"),
+            ]
+        )
+        bold_candidates.extend(
+            [
+                str(data_dir / "fonts" / "NotoSansSC-VF.ttf"),
+                str(data_dir / "font-bold.ttf"),
+            ]
+        )
+
+    ab_reg, ab_bold = _astrbot_data_fonts()
+    reg_candidates.extend(ab_reg)
+    bold_candidates.extend(ab_bold)
+    reg_candidates.extend(_FONT_CANDIDATES_REGULAR)
+    bold_candidates.extend(_FONT_CANDIDATES_BOLD)
+    reg_candidates.extend(_scan_linux_fonts())
+
+    reg: str | None = None
+    for p in reg_candidates:
+        if Path(p).is_file() and _font_has_cjk(p):
+            reg = p
+            break
+    if reg is None:
+        return None, None
+
+    bold: str | None = None
+    for p in bold_candidates:
+        if Path(p).is_file() and (p == reg or _font_has_cjk(p)):
             bold = p
             break
     return reg, bold or reg
 
 
+async def _download_noto_font(dest: Path) -> bool:
+    """从镜像下载开源 Noto Sans SC 可变字体到插件数据目录。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".ttf.part")
+    for url in _FONT_DOWNLOAD_URLS:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(90.0, connect=15.0), follow_redirects=True
+            ) as client:
+                async with client.stream("GET", url) as resp:
+                    if resp.status_code != 200:
+                        continue
+                    with open(tmp, "wb") as f:
+                        async for chunk in resp.aiter_bytes(256 * 1024):
+                            f.write(chunk)
+            if tmp.stat().st_size > 1_000_000 and _font_has_cjk(str(tmp)):
+                os.replace(tmp, dest)
+                return True
+        except Exception:
+            continue
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+    return False
+
+
 class FontBank:
     def __init__(self, custom_path: str = "", data_dir: Path | None = None) -> None:
-        reg, bold = _resolve_font_path(custom_path)
+        self.custom_path = custom_path
+        self.data_dir = data_dir
+        reg, bold = _resolve_font_paths(custom_path, data_dir)
         self.reg_path = reg
         self.bold_path = bold
-        self.data_dir = data_dir
         self._cache: dict[tuple[int, bool], ImageFont.ImageFont] = {}
-        if not reg:
-            raise RuntimeError(
-                "未找到可用的中文字体，请在插件配置 font_path 中指定 ttf/ttc 字体文件，"
-                "或安装系统字体（如 Linux 的 fonts-noto-cjk）"
-            )
+
+    @property
+    def available(self) -> bool:
+        return self.reg_path is not None
+
+    def reload(self) -> None:
+        self._cache.clear()
+        self.reg_path, self.bold_path = _resolve_font_paths(
+            self.custom_path, self.data_dir
+        )
 
     def get(self, size: int, bold: bool = False) -> ImageFont.ImageFont:
         key = (int(size), bool(bold))
         if key in self._cache:
             return self._cache[key]
+        if not self.reg_path:
+            raise RuntimeError("未找到可用的中文字体")
         path = self.bold_path if bold else self.reg_path
-        candidates: list[tuple[str, int]] = [(str(path), 0)]
-        if self.data_dir is not None:
-            named = self.data_dir / ("font-bold.ttf" if bold else "font.ttf")
-            if named.is_file():
-                candidates.insert(0, (str(named), 0))
         font: ImageFont.ImageFont | None = None
-        for p, index in candidates:
+        try:
+            font = ImageFont.truetype(str(path), key[0], index=0)
+        except OSError:
+            font = None
+        # 单文件可变字体（或 Bold 与正文同一文件）：显式指定 wght 轴字重
+        if font is not None:
+            target_wght = 700 if bold else 400
             try:
-                font = ImageFont.truetype(p, key[0], index=index)
-                break
-            except OSError:
-                continue
+                for a in font.get_variation_axes():
+                    nm = a.get("name", b"")
+                    nm_str = (
+                        nm.decode("utf-8", errors="ignore")
+                        if isinstance(nm, bytes)
+                        else str(nm)
+                    ).lower()
+                    if "weight" in nm_str:
+                        font.set_variation_by_axes([target_wght])
+                        break
+            except Exception:
+                pass
         if font is None:
             font = ImageFont.load_default()
         self._cache[key] = font
@@ -301,8 +442,40 @@ class DynamicCardRenderer:
         self.width = max(640, min(1080, int(width or 800)))
         self.max_text_lines = max(4, min(40, int(max_text_lines or 14)))
         self.fonts = FontBank(font_path, data_dir=data_dir)
+        self.data_dir = data_dir
+        self._font_lock = asyncio.Lock()
+
+    @property
+    def font_description(self) -> str:
+        if self.fonts.available:
+            return f"{self.fonts.reg_path} (bold={self.fonts.bold_path})"
+        return "未找到（将自动下载 Noto Sans SC）"
+
+    async def ensure_font(self) -> bool:
+        """确保有可用的中文字体；系统无中文字体时自动下载 Noto Sans SC。"""
+        if self.fonts.available:
+            return True
+        async with self._font_lock:
+            self.fonts.reload()
+            if self.fonts.available:
+                return True
+            base = self.data_dir or Path.cwd()
+            dest = base / "fonts" / "NotoSansSC-VF.ttf"
+            if dest.is_file() and _font_has_cjk(str(dest)):
+                self.fonts.reload()
+                if self.fonts.available:
+                    return True
+            ok = await _download_noto_font(dest)
+            self.fonts.reload()
+            return bool(ok and self.fonts.available)
 
     async def render(self, card: DynamicCard) -> bytes:
+        if not await self.ensure_font():
+            raise RuntimeError(
+                "系统缺少中文字体，且自动下载 Noto Sans SC 失败（网络受限）。"
+                "请将中文字体放入插件数据目录 data/font.ttf，或在插件配置 font_path 指定字体路径，"
+                "或安装系统字体 fonts-noto-cjk。"
+            )
         urls = collect_image_urls(card)[:60]
         sem = asyncio.Semaphore(6)
 

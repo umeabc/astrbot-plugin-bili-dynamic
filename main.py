@@ -106,12 +106,14 @@ class BiliDynamicPlugin(Star):
         self._renderer_key: tuple[Any, ...] | None = None
 
         self._poll_task: asyncio.Task[None] | None = None
+        self._font_warm_task: asyncio.Task[None] | None = None
         self._wake: asyncio.Event | None = None
         self._poll_lock: asyncio.Lock | None = None
         self._closed = False
         self._risk_multiplier = 1.0
         self._last_round_summary = "尚未执行轮询"
         self._last_round_ts = 0.0
+        self._last_render_error = ""
         self._warned_bad_targets: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -260,9 +262,14 @@ class BiliDynamicPlugin(Star):
         self._wake = asyncio.Event()
         self._poll_lock = asyncio.Lock()
         await self._get_client()
+        self._get_renderer()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(
                 self._poll_loop(), name=f"{PLUGIN_NAME}_poll"
+            )
+        if self._font_warm_task is None or self._font_warm_task.done():
+            self._font_warm_task = asyncio.create_task(
+                self._warmup_font(), name=f"{PLUGIN_NAME}_font_warmup"
             )
         logger.info(
             f"[bili_dynamic] 插件已启动，订阅 UID：{self._uids() or '（未配置）'}，"
@@ -279,9 +286,34 @@ class BiliDynamicPlugin(Star):
             task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await task
+        ftask = self._font_warm_task
+        self._font_warm_task = None
+        if ftask and not ftask.done():
+            ftask.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await ftask
         if self._client is not None:
             await self._client.close()
             self._client = None
+
+    async def _warmup_font(self) -> None:
+        try:
+            if self._renderer is None:
+                self._get_renderer()
+            assert self._renderer is not None
+            ok = await self._renderer.ensure_font()
+            if ok:
+                logger.info(
+                    f"[bili_dynamic] 中文字体就绪：{self._renderer.font_description}"
+                )
+            else:
+                logger.error(
+                    "[bili_dynamic] 未找到中文字体且自动下载失败，请在 font_path 配置中文字体路径。"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(f"[bili_dynamic] 字体初始化异常：{exc}")
 
     async def _sleep_interruptible(self, seconds: float) -> None:
         if self._wake is None or self._closed:
@@ -507,19 +539,72 @@ class BiliDynamicPlugin(Star):
         uniq = list(dict.fromkeys(x for x in ids if x))
         return uniq[-MAX_SEEN_PER_UID:]
 
-    def _build_message_chain(self, card: DynamicCard, png_bytes: bytes) -> list[Any]:
-        chain: list[Any] = [Image.fromBytes(png_bytes)]
+    def _build_message_chain(
+        self, card: DynamicCard, png_bytes: bytes, use_local_file: bool = False
+    ) -> list[Any]:
+        if use_local_file:
+            path = self._save_render_file(png_bytes, card.id_str)
+            img_comp = Image.fromFileSystem(str(path))
+        else:
+            img_comp = Image.fromBytes(png_bytes)
+        chain: list[Any] = [img_comp]
         if self._append_link_text():
             chain.append(
                 Plain(f"🔗 {card.author_name} 的动态：{card.url}")
             )
         return chain
 
+    def _save_render_file(self, png_bytes: bytes, dynamic_id: str) -> Path:
+        d = self._data_dir / "rendered"
+        d.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(ch for ch in str(dynamic_id) if ch.isalnum()) or "card"
+        p = d / f"{safe_id}_{int(time.time() * 1000)}.png"
+        p.write_bytes(png_bytes)
+        try:
+            files = sorted(
+                d.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True
+            )
+            for old in files[40:]:
+                with suppress(OSError):
+                    old.unlink()
+        except OSError:
+            pass
+        return p
+
+    def _is_qq_official_target(self, umo: str) -> bool:
+        platform_id = str(umo or "").split(":", 1)[0]
+        pm = getattr(self.context, "platform_manager", None)
+        insts: list[Any] = []
+        if pm is not None:
+            insts = list(getattr(pm, "platform_insts", None) or [])
+            if not insts:
+                getter = getattr(pm, "get_insts", None)
+                if callable(getter):
+                    with suppress(Exception):
+                        insts = list(getter())
+        for p in insts:
+            try:
+                meta = p.meta()
+                if str(meta.id) == platform_id:
+                    return str(getattr(meta, "name", "") or "").startswith("qq_official")
+            except Exception:
+                continue
+        return platform_id.startswith("qq_official")
+
     async def _render_card_bytes(self, card: DynamicCard) -> bytes:
         client = await self._get_client()
         renderer = self._get_renderer()
         renderer.client = client
-        return await renderer.render(card)
+        try:
+            data = await renderer.render(card)
+            self._last_render_error = ""
+            return data
+        except Exception as exc:
+            self._last_render_error = f"{type(exc).__name__}: {exc}"
+            logger.exception(
+                f"[bili_dynamic] 卡片渲染失败（动态 {card.id_str}）：{exc}"
+            )
+            raise
 
     async def _push_card(self, card: DynamicCard, targets: list[str]) -> int:
         if not targets:
@@ -530,11 +615,19 @@ class BiliDynamicPlugin(Star):
             return 0
 
         png_bytes: bytes | None = None
-        try:
-            png_bytes = await self._render_card_bytes(card)
-        except Exception as exc:
+        render_err = ""
+        for attempt in range(2):
+            try:
+                png_bytes = await self._render_card_bytes(card)
+                break
+            except Exception as exc:
+                render_err = str(exc) or type(exc).__name__
+                if attempt == 0:
+                    self._renderer = None
+                    self._renderer_key = None
+        if png_bytes is None:
             logger.error(
-                f"[bili_dynamic] 动态 {card.id_str} 渲染图片失败，降级为文本+链接：{exc}"
+                f"[bili_dynamic] 动态 {card.id_str} 两次渲染图片均失败，附错误原因补发文字：{render_err}"
             )
 
         success = 0
@@ -543,21 +636,23 @@ class BiliDynamicPlugin(Star):
                 await asyncio.sleep(1.5)
             try:
                 if png_bytes is not None:
+                    use_local = self._is_qq_official_target(umo)
                     chain = MessageChain(
-                        self._build_message_chain(card, png_bytes)
+                        self._build_message_chain(card, png_bytes, use_local)
                     )
                     ok = await self.context.send_message(umo, chain)
                 else:
+                    short_err = render_err.replace("\n", " ")[:120]
                     text = (
-                        f"{card.author_name} 发布了新动态：\n"
-                        f"{card.plain_summary(300)}\n{card.url}"
+                        f"⚠️ 动态卡片渲染失败（{short_err}），临时补发文字：\n"
+                        f"{card.author_name}：{card.plain_summary(200)}\n{card.url}"
                     )
                     ok = await self.context.send_message(
                         umo, MessageChain([Plain(text)])
                     )
                 if ok is False:
                     logger.warning(
-                        f"[bili_dynamic] 主动推送未找到匹配平台，目标：{umo}（QQ 官方机器人不支持 send_message 主动推送）"
+                        f"[bili_dynamic] 主动推送未找到匹配平台，目标：{umo}"
                     )
                 else:
                     success += 1
@@ -675,11 +770,20 @@ class BiliDynamicPlugin(Star):
                     return
                 card = cards[0]
                 png = await self._render_card_bytes(card)
-                yield event.chain_result(self._build_message_chain(card, png))
+                pmeta = getattr(event, "platform_meta", None)
+                pname = str(
+                    getattr(pmeta, "name", "") or getattr(pmeta, "type", "") or ""
+                )
+                use_local = pname.startswith("qq_official") or self._is_qq_official_target(
+                    _event_umo(event)
+                )
+                yield event.chain_result(
+                    self._build_message_chain(card, png, use_local)
+                )
             except Exception as exc:
                 logger.exception(f"[bili_dynamic] 测试推送 UID {uid} 失败：{exc}")
                 yield event.plain_result(
-                    f"测试拉取/渲染失败：{exc}\n若频繁出现 -352 风控，请增大轮询间隔或在插件配置中填写登录 Cookie。"
+                    f"测试拉取/渲染失败：{type(exc).__name__}: {exc}\n若是字体缺失可配置 font_path，或在日志搜索“卡片渲染失败”查看完整堆栈。"
                 )
             return
 
@@ -728,6 +832,9 @@ class BiliDynamicPlugin(Star):
         status_text = (
             "📺 B站动态固定推送状态\n"
             f"轮询间隔：{self._poll_interval()} 秒（风控退避倍率 {self._risk_multiplier:.1f}x）\n"
+            + (f"字体：{self._renderer.font_description}\n" if self._renderer else "")
+            + (f"上次渲染错误：{self._last_render_error}\n" if self._last_render_error else "")
+            +
             f"订阅 UP 数：{len(uids)}\n" + "\n".join(uid_lines) + "\n"
             f"推送目标数：{len(targets)}\n" + "\n".join(target_lines) + "\n"
             f"上次轮询：{last_ts}\n{self._last_round_summary}\n\n"

@@ -23,7 +23,7 @@
    ```
 3. 重载/启用插件。插件会起一个后台轮询任务，卸载或重载时会自动取消任务并释放网络会话。
 
-> 字体：Windows 自动使用微软雅黑；Linux 服务器如果没有中文字体，请安装 `fonts-noto-cjk`（Debian/Ubuntu：`apt install fonts-noto-cjk`），或在插件配置 `font_path` 指定中文字体文件路径。字体缺失时插件会给出明确报错提示。
+> 字体：Windows 自动使用微软雅黑；Linux 会依次查找系统 CJK 字体与 AstrBot 的 `data/font.ttf`。如果都没有（例如默认 Docker 镜像无中文字体），插件会**自动下载开源 Noto Sans SC 字体**并缓存在插件数据目录 `fonts/NotoSansSC-VF.ttf`（约 17MB，首次启动后台下载一次，后续不再下载）。若服务器连 jsDelivr 也不通，可在 WebUI `font_path` 指定任意 ttf/ttc/otf 中文字体文件，或执行 `apt install fonts-noto-cjk`。
 
 ## 快速配置（3 步）
 
@@ -76,8 +76,8 @@
 - **为什么提示 `-352` 或“连续返回空动态列表”？**
   B 站对未登录的游客请求和单 IP 高频请求有较强风控，部分共享机房/家庭宽带 IP 匿名额度尤其紧。插件遇到限流会自动退避（下一轮间隔按 2x、4x 增长，最高 6 倍），恢复后自动降回正常间隔。
   建议：① 在 `cookie` 里填入一个登录账号的 Cookie；② 把 `poll_interval_seconds` 调大到 120~300 秒；③ 不要在短时间内频繁手动 `check`。
-- **QQ 官方机器人收不到定时推送？**
-  AstrBot 的 `Context.send_message` 官方文档注明 **QQ 官方机器人（`qq_official`）不支持主动推送消息**。请使用 OneBot v11（如 NapCat、Lagrange 接入 `aiocqhttp`）或其他支持主动消息的平台适配器。
+- **QQ 官方机器人主动推送说明**
+  新版 AstrBot（v4.30+）的 `qq_official` 适配器支持 `send_by_session`：私聊（C2C）可直接主动推送，群聊主动推送需要机器人所在群已开启主动消息权限（或会话缓存过 `msg_id`）。图片对群/私聊走 base64 上传 QQ 媒体接口；对 QQ 频道子频道插件会自动改用本地文件路径（`file_image`）发送以兼容频道路径。
 - **隔离对话（`platform_settings.unique_session`）影响推送目标吗？**
   用 `/bili_dynamic bind` 绑定的 `unified_msg_origin` 保存的是绑定那一刻的会话格式。如果之后切换了 AstrBot 的“隔离对话”开关，请在新群会话里重新执行一次 `/bili_dynamic bind`（或改用 WebUI `push_targets` 里稳定的群格式）。
 - **支持推送给多个群吗？**

@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 from PIL import Image as PILImage
 
+from dynamic_parser import parse_dynamic
+
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -23,6 +25,10 @@ class _Image:
     @staticmethod
     def fromBytes(b):
         return ("image", b)
+
+    @staticmethod
+    def fromFileSystem(p):
+        return ("file_image", p)
 
 
 class _Plain:
@@ -104,6 +110,7 @@ class FakeEvent:
 class FakeContext:
     def __init__(self):
         self.sent = []
+        self.platform_manager = None
 
     async def send_message(self, umo, chain):
         self.sent.append((umo, chain))
@@ -268,3 +275,62 @@ async def test_bind_unbind_permissions_and_status(env):
     )
     assert "移除" in out[0][1]
     assert "aiocqhttp:GroupMessage:12345" not in plugin._effective_targets()
+
+
+async def test_render_failure_reports_reason_and_qq_official_local_path(env):
+    plugin, ctx = env
+    card = parse_dynamic(
+        {
+            "id_str": "555",
+            "type": "DYNAMIC_TYPE_WORD",
+            "modules": {
+                "module_author": {"name": "BA校委会", "mid": 1, "pub_ts": 1798200000},
+                "module_dynamic": {"desc": {"text": "测试正文"}},
+            },
+        }
+    )
+
+    class BadRenderer:
+        font_description = "bad"
+
+        async def render(self, c):
+            raise RuntimeError("字体测试异常")
+
+    plugin._renderer = BadRenderer()
+    # 直接固定 renderer key，防止重建时覆盖 BadRenderer
+    orig_get_renderer = plugin._get_renderer
+
+    def fake_get_renderer():
+        if plugin._renderer is None:
+            plugin._renderer = BadRenderer()
+        return plugin._renderer
+
+    plugin._get_renderer = fake_get_renderer  # type: ignore[assignment]
+    ok = await plugin._push_card(card, ["aiocqhttp:GroupMessage:888"])
+    plugin._get_renderer = orig_get_renderer  # type: ignore[assignment]
+    assert ok == 1
+    text_sent = ctx.sent[-1][1].chain[0].text
+    assert text_sent.startswith("⚠️ 动态卡片渲染失败")
+    assert "字体测试异常" in text_sent
+    assert plugin._last_render_error
+
+    # 模拟 qq_official 自定义 platform id（如 default_1905790299）→ 走本地文件路径
+    class Meta:
+        id = "default_1905790299"
+        name = "qq_official"
+
+    class Inst:
+        def meta(self):
+            return Meta()
+
+    class PM:
+        platform_insts = [Inst()]
+
+    ctx.platform_manager = PM()
+    assert plugin._is_qq_official_target("default_1905790299:GroupMessage:abc") is True
+    assert plugin._is_qq_official_target("aiocqhttp:GroupMessage:888") is False
+
+    chain = plugin._build_message_chain(card, b"pngbytes", use_local_file=True)
+    assert chain[0][0] == "file_image"
+    assert Path(chain[0][1]).is_file()
+    assert Path(chain[0][1]).read_bytes() == b"pngbytes"

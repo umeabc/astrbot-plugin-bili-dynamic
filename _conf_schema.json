@@ -62,7 +62,7 @@
     "type": "string",
     "description": "自定义中文字体文件路径（可选）",
     "default": "",
-    "hint": "留空自动查找微软雅黑、Noto Sans CJK、苹方、文泉驿等系统字体。Linux 精简镜像若中文显示方块，请安装 fonts-noto-cjk 或在此指定 ttf/ttc/otf 路径。"
+    "hint": "留空自动查找系统字体 / AstrBot data/font.ttf；若容器内没有任何中文字体（如默认 Docker 镜像），会自动从 jsDelivr 下载开源 Noto Sans SC 并缓存到插件数据目录。也可手动指定 ttf/ttc/otf 路径。"
   },
   "admin_only": {
     "type": "bool",

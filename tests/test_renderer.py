@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 
+import card_renderer
 from card_renderer import DynamicCardRenderer
 from dynamic_parser import DynamicCard, ImageItem, parse_dynamic
 
@@ -30,6 +31,10 @@ def check_png(data: bytes, width: int) -> Image.Image:
 
 
 async def test_render_real_types():
+    if not DynamicCardRenderer(client=FakeImageClient()).fonts.available:
+        import pytest
+
+        pytest.skip("本机无系统 CJK 字体")
     items = json.loads(FIXTURE.read_text(encoding="utf-8"))["items"]
     renderer = DynamicCardRenderer(client=FakeImageClient(), width=800)
     for it in items:
@@ -39,6 +44,10 @@ async def test_render_real_types():
 
 
 async def test_render_nine_grid_and_long_text():
+    if not DynamicCardRenderer(client=FakeImageClient()).fonts.available:
+        import pytest
+
+        pytest.skip("本机无系统 CJK 字体")
     imgs = [
         {"url": f"https://i0.hdslb.com/bfs/dynamic/test_{i}.jpg", "width": 800, "height": 600}
         for i in range(12)
@@ -84,3 +93,58 @@ async def test_render_nine_grid_and_long_text():
         notice="充电专属动态 · 开通充电后可查看",
     )
     check_png(await renderer.render(card2), 800)
+
+
+async def test_font_auto_download_when_system_has_no_cjk(monkeypatch, tmp_path):
+    """模拟 Docker 无任何 CJK 系统字体：自动下载缓存 Noto Sans SC 后正常出图。"""
+    # 强制所有系统路径探测为空
+    monkeypatch.setattr(card_renderer, "_FONT_CANDIDATES_REGULAR", [])
+    monkeypatch.setattr(card_renderer, "_FONT_CANDIDATES_BOLD", [])
+    monkeypatch.setattr(card_renderer, "_scan_linux_fonts", lambda: [])
+    monkeypatch.setattr(card_renderer, "_astrbot_data_fonts", lambda: ([], []))
+
+    calls = {"download": 0}
+
+    async def fake_download(dest: Path) -> bool:
+        calls["download"] += 1
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"fake-noto-sans-sc-font-bytes")
+        return True
+
+    monkeypatch.setattr(card_renderer, "_download_noto_font", fake_download)
+    monkeypatch.setattr(
+        card_renderer,
+        "_font_has_cjk",
+        lambda p: str(p).endswith("NotoSansSC-VF.ttf") and Path(p).is_file(),
+    )
+    monkeypatch.setattr(
+        DynamicCardRenderer,
+        "_render_sync",
+        lambda self, card, raw_map: _tiny_png(),
+    )
+
+    renderer = DynamicCardRenderer(
+        client=FakeImageClient(), width=800, data_dir=tmp_path / "pdata"
+    )
+    assert not renderer.fonts.available
+    card = parse_dynamic(
+        {
+            "id_str": "7788",
+            "type": "DYNAMIC_TYPE_WORD",
+            "modules": {
+                "module_author": {"name": "BA校委会", "mid": 1, "pub_ts": 1798200000},
+                "module_dynamic": {"desc": {"text": "中文渲染测试文字 12345"}},
+            },
+        }
+    )
+    check_png(await renderer.render(card), 800)
+    assert calls["download"] == 1
+    # 第二次渲染命中本地缓存，不再重复下载
+    check_png(await renderer.render(card), 800)
+    assert calls["download"] == 1
+
+
+def _tiny_png() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 300), (255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
